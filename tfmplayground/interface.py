@@ -1,11 +1,20 @@
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn.functional as F
+from scipy.special import softmax as scipy_softmax
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import FunctionTransformer, LabelEncoder, OrdinalEncoder, QuantileTransformer, StandardScaler
+from sklearn.preprocessing import (
+    FunctionTransformer,
+    LabelEncoder,
+    OrdinalEncoder,
+    PowerTransformer,
+    QuantileTransformer,
+    RobustScaler,
+    StandardScaler,
+)
 
 from tfmplayground.models import TabularFoundationModel
 from tfmplayground.utils import get_default_device, make_regression_decoder
@@ -19,6 +28,10 @@ def to_pandas(x):
 
 def to_numeric(x):
     return x.apply(pd.to_numeric, errors="coerce").to_numpy()
+
+
+def softmax(logits: np.ndarray) -> np.ndarray:
+    return scipy_softmax(logits, axis=1)
 
 
 def get_feature_preprocessor(X: np.ndarray | pd.DataFrame) -> Pipeline:
@@ -75,14 +88,78 @@ def get_feature_preprocessor(X: np.ndarray | pd.DataFrame) -> Pipeline:
     return Pipeline(steps)
 
 
+def saturate(x: np.ndarray, bound: float) -> np.ndarray:
+    """maps x smoothly into (-bound, bound): x / sqrt(1 + (x / bound)^2), kumo's Clip(method="saturate")"""
+    return x / np.sqrt(1 + (x / bound) ** 2)
+
+
+class LogSigmaClip(TransformerMixin, BaseEstimator):
+    """
+    kumo's ClipSigma(method="log"): fits mean +- threshold * std per column on the train rows that lie inside those
+    bounds, then pulls every value outside back to bound + log1p(|x|), so outliers keep their order but stop dominating
+    """
+
+    def __init__(self, threshold: float = 4.0):
+        self.threshold = threshold
+
+    def fit(self, X: np.ndarray, y=None):
+        mean, std = X.mean(axis=0), np.maximum(X.std(axis=0), 1e-6)
+        lower, upper = mean - self.threshold * std, mean + self.threshold * std
+        kept = (lower <= X) & (upper >= X)
+        count = kept.sum(axis=0)
+        kept_mean = np.where(kept, X, 0.0).sum(axis=0) / np.maximum(count, 1)
+        kept_var = (np.where(kept, X - kept_mean, 0.0) ** 2).sum(axis=0) / np.maximum(count - 1, 1)
+        mean = np.where(count > 0, kept_mean, mean)
+        std = np.where(count > 0, np.maximum(np.sqrt(kept_var), 1e-6), std)
+        self.lower_, self.upper_ = mean - self.threshold * std, mean + self.threshold * std
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        log_abs = np.log1p(np.abs(X))
+        return np.minimum(np.maximum(X, self.lower_ - log_abs), self.upper_ + log_abs)
+
+
+# the numeric transforms an estimator can see, as in kumo tabular's round robin (sdm/models/kumo/tabular/recipe.py)
+NORM_METHODS = ("none", "power", "robust", "quantile")
+
+
+def get_norm(method: str, n_rows: int, seed: int) -> Pipeline | None:
+    """
+    the numeric transform of one estimator, fitted on its context rows; inputs are already standard scaled
+
+    - none: the standard-scaled features as they are
+    - power: Yeo-Johnson power transform, standardized after (tabicl, tabfm, kumo)
+    - robust: median / interquartile range scaling, squashed smoothly into (-3, 3) (kumo)
+    - quantile: ranks mapped to a normal distribution (tabpfn, tabicl; kumo's RankGaussian)
+    """
+    if method not in NORM_METHODS:
+        raise ValueError(f"norm method must be one of {NORM_METHODS}, not {method!r}")
+    if method == "none":
+        return None
+    # kumo clips standardized values to +-100 first, so a few huge outliers cannot break the fits below
+    steps = [("clip", FunctionTransformer(np.clip, kw_args={"a_min": -100.0, "a_max": 100.0}))]
+    if method == "power":
+        steps.append(("power", PowerTransformer(method="yeo-johnson", standardize=True)))
+    elif method == "robust":
+        steps.append(("robust", RobustScaler()))
+        steps.append(("saturate", FunctionTransformer(saturate, kw_args={"bound": 3.0})))
+    else:
+        quantile = QuantileTransformer(n_quantiles=min(1000, n_rows), output_distribution="normal", random_state=seed)
+        steps.append(("quantile", quantile))
+    return Pipeline(steps)
+
+
 class TabularClassifier:
     """
     scikit-learn like interface
 
     with n_estimators > 1, predict_proba averages several forward passes; estimator 0 sees the data as it is, every
-    other estimator sees its own feature order and class shift, and every odd one sees quantile-normalized features,
-    like the column/class shuffles and preprocessors that tabicl and tabpfn ensemble over. with max_context, every
-    estimator takes its own random subset of at most max_context train rows as context
+    other estimator sees its own feature order and class shift, and estimator i sees the numeric transform
+    norm_methods[i % len(norm_methods)], like the column/class shuffles and preprocessors that tabicl, tabpfn and kumo
+    ensemble over. with max_context, every estimator takes its own random subset of at most max_context train rows as
+    context. outlier_threshold clips every estimator's features like kumo (LogSigmaClip), softmax_temperature divides
+    the logits, and average_logits averages logits before the softmax (tabicl, kumo, tabfm) instead of probabilities
+    after it (tabpfn)
     """
 
     def __init__(
@@ -92,16 +169,26 @@ class TabularClassifier:
         n_estimators: int = 1,
         max_context: int | None = None,
         seed: int = 0,
+        norm_methods: tuple[str, ...] = ("none", "quantile"),
+        outlier_threshold: float | None = None,
+        softmax_temperature: float = 1.0,
+        average_logits: bool = False,
     ):
         if device is None:
             device = get_default_device()
         if n_estimators < 1:
             raise ValueError(f"n_estimators must be at least 1, not {n_estimators}")
+        for method in norm_methods:
+            get_norm(method, 1, seed)  # raises on unknown methods now, not at predict time
         self.model = model.to(device)
         self.device = device
         self.n_estimators = n_estimators
         self.max_context = max_context
         self.seed = seed
+        self.norm_methods = tuple(norm_methods)
+        self.outlier_threshold = outlier_threshold
+        self.softmax_temperature = softmax_temperature
+        self.average_logits = average_logits
 
     def fit(self, X_train: np.ndarray, y_train: np.ndarray):
         """stores X_train and y_train for later use, also computes the highest class number occuring in num_classes"""
@@ -119,16 +206,23 @@ class TabularClassifier:
 
     def predict_proba(self, X_test: np.ndarray) -> np.ndarray:
         """
-        averages class probabilities of n_estimators forward passes, each cut to the classes seen in training
+        averages class probabilities (or logits, then softmax) of n_estimators forward passes, each cut to the classes
+        seen in training
         """
         X_test = self.feature_preprocessor.transform(X_test)
-        probabilities = [self.estimator_proba(X_test, i) for i in range(self.n_estimators)]
-        return np.mean(probabilities, axis=0)
+        logits = [self.estimator_logits(X_test, i) for i in range(self.n_estimators)]
+        if self.average_logits:
+            return softmax(np.mean(logits, axis=0))
+        return np.mean([softmax(estimator) for estimator in logits], axis=0)
 
     def estimator_proba(self, X_test: np.ndarray, i: int) -> np.ndarray:
+        """class probabilities of estimator i alone"""
+        return softmax(self.estimator_logits(X_test, i))
+
+    def estimator_logits(self, X_test: np.ndarray, i: int) -> np.ndarray:
         """
-        runs estimator i: picks its context rows, feature order, preprocessing and class shift, runs the model, applies
-        softmax and undoes the class shift
+        runs estimator i: picks its context rows, feature order, numeric transform, outlier clip and class shift, runs
+        the model, divides by the softmax temperature and undoes the class shift
         """
         rng = np.random.default_rng(self.seed + i)
         X_train, y_train = self.X_train, self.y_train
@@ -143,11 +237,12 @@ class TabularClassifier:
         if i > 0:
             features = rng.permutation(X_train.shape[1])
             X_train, X_test = X_train[:, features], X_test[:, features]
-        if i % 2 == 1:
-            quantiles = QuantileTransformer(
-                n_quantiles=min(1000, len(X_train)), output_distribution="normal", random_state=self.seed + i
-            )
-            X_train, X_test = quantiles.fit_transform(X_train), quantiles.transform(X_test)
+        norm = get_norm(self.norm_methods[i % len(self.norm_methods)], len(X_train), self.seed + i)
+        if norm is not None:
+            X_train, X_test = norm.fit_transform(X_train), norm.transform(X_test)
+        if self.outlier_threshold is not None:
+            clip = LogSigmaClip(self.outlier_threshold).fit(X_train)
+            X_train, X_test = clip.transform(X_train), clip.transform(X_test)
         shift = i % self.num_classes
         y_train = (y_train + shift) % self.num_classes
         self.model.eval()
@@ -160,11 +255,10 @@ class TabularClassifier:
             if out.shape[-1] < self.num_classes:
                 raise ValueError(f"model has {out.shape[-1]} outputs, data has {self.num_classes} classes")
             # our pretrained classifier supports up to num_outputs classes, if the dataset has less we cut off the rest
-            out = out[:, : self.num_classes].float()
-            # apply softmax to get a probability distribution
-            probabilities = F.softmax(out, dim=1).to("cpu").numpy()
+            out = out[:, : self.num_classes].float() / self.softmax_temperature
+            logits = out.to("cpu").numpy()
         # class c was shown to the model as class (c + shift) % num_classes
-        return probabilities[:, (np.arange(self.num_classes) + shift) % self.num_classes]
+        return logits[:, (np.arange(self.num_classes) + shift) % self.num_classes]
 
 
 class TabularRegressor:

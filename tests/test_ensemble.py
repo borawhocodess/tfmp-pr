@@ -61,3 +61,47 @@ def test_context_subsets_keep_every_class_and_repeat():
     assert classifier.model.seen == [{0, 1}]
     classifier.max_context = None
     np.testing.assert_array_equal(classifier.predict_proba(X[20000:]), classifier.predict_proba(X[20000:]))
+
+
+@pytest.mark.parametrize("average_logits", [False, True])
+def test_every_norm_method_keeps_classes(average_logits):
+    """Each numeric transform, the outlier clip and the temperature keep a nearest-neighbor ensemble's answers."""
+    rng = np.random.default_rng(0)
+    centers = 10 * rng.normal(size=(3, 5))
+    y = rng.integers(0, 3, 120)
+    X = centers[y] + rng.normal(size=(120, 5))
+    X[0, 0] = 1e6  # one huge outlier, which the clips have to survive
+    classifier = TabularClassifier(
+        NearestNeighbor(),
+        "cpu",
+        n_estimators=4,
+        norm_methods=("none", "power", "robust", "quantile"),
+        outlier_threshold=4.0,
+        softmax_temperature=0.9,
+        average_logits=average_logits,
+    )
+    classifier.fit(X[:100], y[:100])
+    probabilities = classifier.predict_proba(X[100:])
+    assert np.allclose(probabilities.sum(axis=1), 1)
+    assert (probabilities.argmax(axis=1) == y[100:]).all()
+
+
+def test_defaults_average_probabilities_at_temperature_one():
+    """The defaults keep the old behaviour: probabilities of the plain softmax, averaged."""
+    rng = np.random.default_rng(0)
+    X, y = rng.normal(size=(60, 4)), rng.integers(0, 2, 60)
+    classifier = TabularClassifier(NearestNeighbor(), "cpu", n_estimators=2).fit(X[:50], y[:50])
+    X_test = classifier.feature_preprocessor.transform(X[50:])
+    expected = np.mean([classifier.estimator_proba(X_test, i) for i in range(2)], axis=0)
+    np.testing.assert_allclose(classifier.predict_proba(X[50:]), expected)
+
+
+def test_log_sigma_clip_matches_kumo():
+    """Values inside mean +- 4 std stay, an outlier is pulled back to the bound plus log1p of its size."""
+    from tfmplayground.interface import LogSigmaClip
+
+    X = np.concatenate([np.random.default_rng(0).normal(size=(1000, 1)), [[1000.0]]])
+    clip = LogSigmaClip(4.0).fit(X)
+    out = clip.transform(X)
+    np.testing.assert_array_equal(out[:-1], X[:-1])
+    assert out[-1, 0] == pytest.approx(clip.upper_[0] + np.log1p(1000.0))

@@ -29,12 +29,18 @@ class ThinkingRows(nn.Module):
         self.row_tokens = nn.Parameter(torch.empty(num_thinking_rows, e))
         nn.init.normal_(self.row_tokens)
 
-    def forward(self, x, sep):
+    def forward(self, x, y, sep):
+        """
+        writes thinking rows, features and target into one buffer:
+        three torch.cat calls kept up to three copies of the table alive (apsfailure oom)
+        """
         b, r, c, e = x.shape
-        thinking = self.row_tokens.unsqueeze(0).unsqueeze(2).expand(b, -1, c, -1)
-        x = torch.cat([thinking, x], dim=1)
-        sep = sep + self.num_thinking_rows
-        return x, sep
+        t = self.num_thinking_rows
+        out = x.new_empty(b, t + r, c + 1, e, dtype=torch.promote_types(x.dtype, self.row_tokens.dtype))
+        out[:, :t] = self.row_tokens.unsqueeze(0).unsqueeze(2)
+        out[:, t:, :c] = x
+        out[:, t:, c:] = y
+        return out, sep + t
 
 
 # -----------------------------------------------------------------------------
@@ -81,8 +87,8 @@ class ModdedNanoTabPFN(nn.Module):
         x_src = self.feature_encoder(x_src, sep)
         num_rows = x_src.shape[1]
         y_src = self.target_encoder(y_src, num_rows)
-        src = torch.cat([x_src, y_src], 2)
-        src, sep = self.thinking_rows(src, sep)
+        src, sep = self.thinking_rows(x_src, y_src, sep)
+        del x_src, y_src
         output = self.transformer_encoder(src, sep)
         output = output[:, sep:, :-1, :].mean(dim=2)
         output = self.decoder(output)

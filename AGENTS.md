@@ -49,7 +49,7 @@ uv run ruff format .          # Format
 uv run ruff format --check .  # Check formatting without writing
 ```
 
-Config lives in `pyproject.toml` (`[tool.ruff]`): line length 120, target `py312`, rules `E`, `F`, `I`, `UP`, `B`, `SIM`. The vendored files (`models/moddednanotabpfn.py`, `models/nanotabicl.py`, `priors/nanotabicl.py`) are excluded from the formatter and have per-file lint ignores, so their diffs against upstream stay small.
+Config lives in `pyproject.toml` (`[tool.ruff]`): line length 120, target `py312`, rules `E`, `F`, `I`, `UP`, `B`, `SIM`. The vendored files (`models/moddednanotabpfn.py`, `models/nanotabicl.py`, `priors/nanotabicl.py`) are excluded from the formatter and have per-file lint ignores, so their diffs against upstream stay small. One intended diff: `ThinkingRows` in `models/moddednanotabpfn.py` writes thinking rows, features and target into one buffer instead of three `torch.cat` calls, so inference on big tables (APSFailure, 76K rows x 170 features) keeps one copy of the table; `tests/test_moddednanotabpfn.py` checks it matches the concatenation.
 
 There is no CI in this repo. Run `ruff check` and `ruff format --check` on touched files before finishing a task.
 

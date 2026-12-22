@@ -11,9 +11,10 @@ class TrainingConfig(ABC):
     seed: int = 2402
     lr: float = 1e-4
     batch_size: int = 1
-    steps: int = 100
-    epochs: int = 10000
+    steps: int = 1_000_000
+    eval_every: int = 100
     grad_clip: float = 1.0
+    accumulation_steps: int = 1
 
     @property
     @abstractmethod
@@ -48,6 +49,7 @@ class ExperimentConfig(ABC):
 
     name: str = "test"
     experiments_dir: str = "workdir/experiments"
+    resume: str | None = None
 
     @property
     @abstractmethod

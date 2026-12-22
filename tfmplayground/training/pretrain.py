@@ -193,6 +193,7 @@ def pretrainTFM(
             total_loss = 0.0
             num_valid = 0
             num_accumulated = 0
+            skipped = 0
             while step < training.steps and (num_valid == 0 or step % training.eval_every != 0):
                 x_train, y_train, x_test, y_test = next(batches)
                 x_train = x_train.to(device)
@@ -200,6 +201,7 @@ def pretrainTFM(
                 x_test = x_test.to(device)
                 y_test = y_test.to(device)
                 if not all(torch.isfinite(t).all() for t in (x_train, y_train, x_test, y_test)):
+                    skipped += 1
                     continue
 
                 if regression_task:
@@ -208,10 +210,12 @@ def pretrainTFM(
                     y_train = (y_train - y_mean) / y_std
                     y_test = (y_test - y_mean) / y_std
                     if not torch.isfinite(y_train).all() or not torch.isfinite(y_test).all():
+                        skipped += 1
                         continue
 
                 output = model(x_train, y_train, x_test)
                 if not torch.isfinite(output).all():
+                    skipped += 1
                     continue
                 if classification_task:
                     y_test = y_test.reshape((-1,)).to(torch.long)
@@ -223,6 +227,7 @@ def pretrainTFM(
 
                 losses = criterion(output, y_test)
                 if not torch.isfinite(losses).all():
+                    skipped += 1
                     continue
 
                 loss = losses.mean()
@@ -244,7 +249,7 @@ def pretrainTFM(
             optimizer.eval()
 
             step_time = (end_time - train_start_time) / num_valid
-            callback.on_eval(step, step_time, mean_loss, model)
+            callback.on_eval(step, step_time, mean_loss, model, skipped=skipped)
             experiment.save_checkpoints(model)
             experiment.save_resume(model, optimizer, prior, step)
     except KeyboardInterrupt:
